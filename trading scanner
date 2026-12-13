@@ -1,0 +1,204 @@
+# Sweep Scanner: setup (about 15 minutes, no coding)
+
+1. **GitHub account + repo.** Sign up at github.com. Click New repository, name it `sweep-scanner`, set it to **Public** (free scheduled runs are unlimited for public repos), then Create.
+2. **Upload the files.** Unzip this folder. In the repo click Add file > Upload files and drag in everything inside it, including the `.github`, `data` and `docs` folders. Click Commit.
+   If `.github` doesn't upload, use Add file > Create new file, type `.github/workflows/scan.yml` as the name, and paste in that file's contents.
+3. **Discord webhook.** In your Discord server: Server Settings > Integrations > Webhooks > New Webhook > choose a channel > Copy Webhook URL.
+4. **Save the webhook secretly.** In the repo: Settings > Secrets and variables > Actions > New repository secret. Name: `DISCORD_WEBHOOK`. Value: the URL. Save.
+5. **Turn on the dashboard.** Settings > Pages > Source: Deploy from a branch > Branch `main`, folder `/docs` > Save. Your dashboard link appears there after a minute.
+6. **First run.** Actions tab > scan > Run workflow. The first run only records a baseline (no Discord spam). After that it runs every 15 minutes and alerts on new candle-close sweeps.
+
+**Add or remove symbols:** edit `symbols.json`. Use the Yahoo Finance ticker, and `"class": "fx"` (17:00 NY close) or `"crypto"` (00:00 UTC close).
+**If alerts stop:** GitHub can pause scheduled jobs on quiet repos. Open the Actions tab and click Enable.
+
+yfinance>=0.2.40
+pandas>=2.2
+
+"""Sweep scanner: 4H / Daily / Weekly / Monthly.
+Rule: when a candle CLOSES, if it traded beyond the previous candle's high or low, that is a sweep.
+Tag 'inside' = closed back inside the old level, 'beyond' = closed past it."""
+import json, os, urllib.request
+from datetime import datetime, timezone
+import pandas as pd
+import yfinance as yf
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(ROOT, "data", "state.json")
+PAGE = os.path.join(ROOT, "docs", "index.html")
+TFS = ["4H", "D", "W", "M"]
+# FX/metals/indices close at 17:00 New York; crypto at 00:00 UTC (TradingView defaults)
+CLASSES = {"fx": ("America/New_York", 17, "FRI"), "crypto": ("UTC", 0, "MON")}
+AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+
+
+def loc(idx, tz):
+    return idx.tz_localize(tz, ambiguous="NaT", nonexistent="shift_forward")
+
+
+def with_end(df, h, tz):
+    df = df.copy()
+    df["End"] = loc(df.index.tz_localize(None).normalize() + pd.Timedelta(hours=h), tz)
+    return df
+
+
+def build(df, cls):
+    tz, h, anchor = CLASSES[cls]
+    df.index = pd.to_datetime(df.index)
+    df.index = df.index.tz_localize("UTC") if df.index.tz is None else df.index
+    df = df.tz_convert(tz)
+    b4 = df.resample("4h", origin="start_day", offset=f"{h}h").agg(AGG).dropna()
+    b4["End"] = b4.index + pd.Timedelta(hours=4)
+    d = df.resample("1D", offset=f"{h}h").agg(AGG).dropna()
+    d.index = loc((d.index.tz_localize(None) + pd.Timedelta(days=1)).normalize(), tz)
+    w = d.resample(f"W-{anchor}").agg(AGG).dropna()
+    m = d.resample("ME").agg(AGG).dropna()
+    return {"4H": b4, "D": with_end(d, h, tz), "W": with_end(w, h, tz), "M": with_end(m, h, tz)}
+
+
+def sweeps(bars, now):
+    closed = bars[bars["End"] <= now]
+    if len(closed) < 2:
+        return []
+    prev, cur, ts = closed.iloc[-2], closed.iloc[-1], closed.index[-1]
+    out = []
+    if cur.High > prev.High:
+        out.append(("high", prev.High, cur.High, "inside" if cur.Close <= prev.High else "beyond", ts))
+    if cur.Low < prev.Low:
+        out.append(("low", prev.Low, cur.Low, "inside" if cur.Close >= prev.Low else "beyond", ts))
+    return out
+
+
+def discord(text):
+    url = os.environ.get("DISCORD_WEBHOOK")
+    if not url:
+        return
+    req = urllib.request.Request(url, json.dumps({"content": text}).encode(),
+                                 {"Content-Type": "application/json", "User-Agent": "sweep-scanner"})
+    try:
+        urllib.request.urlopen(req, timeout=15)
+    except Exception as e:
+        print("Discord error:", e)
+
+
+def fetch(ticker):
+    df = yf.download(ticker, period="730d", interval="1h", progress=False, auto_adjust=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df[["Open", "High", "Low", "Close"]].dropna()
+
+
+def ago(iso):
+    mins = int((datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() // 60)
+    return f"{mins}m" if mins < 60 else f"{mins // 60}h" if mins < 2880 else f"{mins // 1440}d"
+
+
+def render(state, symbols):
+    latest = {}
+    for e in state["events"]:  # newest first
+        latest.setdefault((e["symbol"], e["tf"]), e)
+    rows = ""
+    for s in symbols:
+        cells = ""
+        for tf in TFS:
+            e = latest.get((s, tf))
+            if e:
+                up = e["side"] == "high"
+                cells += (f'<td class="{"hi" if up else "lo"}"><b>{"▲ high" if up else "▼ low"}</b>'
+                          f'<small>{e["tag"]} · {ago(e["found"])}</small></td>')
+            else:
+                cells += '<td class="none">–</td>'
+        rows += f"<tr><th>{s}</th>{cells}</tr>"
+    log = "".join(
+        f'<tr><td>{ago(e["found"])} ago</td><td>{e["symbol"]}</td><td>{e["tf"]}</td>'
+        f'<td>{"high" if e["side"]=="high" else "low"} {e["level"]:.5g} → {e["extreme"]:.5g}</td>'
+        f'<td>closed {e["tag"]}</td></tr>' for e in state["events"][:60])
+    html = PAGE_TPL.replace("__ROWS__", rows).replace("__LOG__", log or '<tr><td colspan="5">No sweeps yet. The first scan sets a baseline.</td></tr>')
+    html = html.replace("__HEAD__", "".join(f"<th>{t}</th>" for t in TFS))
+    html = html.replace("__UPDATED__", datetime.now(timezone.utc).strftime("%d %b %H:%M UTC"))
+    open(PAGE, "w", encoding="utf-8").write(html)
+
+
+PAGE_TPL = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sweep Scanner</title>
+<style>
+:root{--bg:#f3f5f7;--fg:#14202b;--mut:#6b7a88;--card:#fff;--line:#d9e0e6;--hi:#b3261e;--lo:#0b7a4b}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1620;--fg:#e4ebf1;--mut:#8a99a8;--card:#152230;--line:#26384a;--hi:#ff7b72;--lo:#4fd69c}}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif;padding:20px}
+h1{font-size:22px;margin:0 0 4px}p{color:var(--mut);margin:0 0 18px}
+.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px;margin-bottom:24px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+thead th{color:var(--mut);font-weight:500}tbody th{font-weight:600}
+td small{display:block;color:var(--mut);font-size:12px}
+.hi b{color:var(--hi)}.lo b{color:var(--lo)}.none{color:var(--mut)}
+h2{font-size:17px;margin:0 0 8px}
+</style></head><body>
+<h1>Sweep Scanner</h1><p>Latest sweep per symbol and timeframe, checked at candle close. Updated __UPDATED__.
+▲ high = previous high taken (bearish pressure). ▼ low = previous low taken (bullish pressure).</p>
+<div class="wrap"><table><thead><tr><th>Symbol</th>__HEAD__</tr></thead><tbody>__ROWS__</tbody></table></div>
+<h2>Recent sweeps</h2>
+<div class="wrap"><table><tbody>__LOG__</tbody></table></div>
+</body></html>"""
+
+
+def main():
+    symbols = json.load(open(os.path.join(ROOT, "symbols.json")))
+    first = not os.path.exists(STATE)
+    state = json.load(open(STATE)) if not first else {"seen": [], "events": []}
+    now = pd.Timestamp.now(tz="UTC")
+    for name, meta in symbols.items():
+        try:
+            tfs = build(fetch(meta["ticker"]), meta["class"])
+        except Exception as e:
+            print("skip", name, e)
+            continue
+        for tf in TFS:
+            for side, level, extreme, tag, ts in sweeps(tfs[tf], now):
+                key = f"{name}|{tf}|{ts.isoformat()}|{side}"
+                if key in state["seen"]:
+                    continue
+                state["seen"].append(key)
+                ev = dict(symbol=name, tf=tf, side=side, level=float(level), extreme=float(extreme),
+                          tag=tag, found=datetime.now(timezone.utc).isoformat())
+                state["events"].insert(0, ev)
+                if not first:
+                    what = "previous HIGH" if side == "high" else "previous LOW"
+                    discord(f"{'🔴' if side=='high' else '🟢'} **{name} {tf}** swept {what} {level:.5g} "
+                            f"(reached {extreme:.5g}), closed back {tag} the level" if tag == "inside" else
+                            f"{'🔴' if side=='high' else '🟢'} **{name} {tf}** swept {what} {level:.5g} "
+                            f"(reached {extreme:.5g}), closed beyond the level")
+    state["seen"] = state["seen"][-3000:]
+    state["events"] = state["events"][:300]
+    json.dump(state, open(STATE, "w"))
+    render(state, list(symbols))
+
+
+if __name__ == "__main__":
+    main()
+
+name: scan
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: scan
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python scanner.py
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+      - run: |
+          git config user.name "scanner-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "update" && git pull --rebase && git push)
